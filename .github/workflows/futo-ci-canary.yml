@@ -1,0 +1,79 @@
+name: Native CI canary
+run-name: ci-canary/${{ inputs.nonce }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      nonce:
+        required: true
+        type: string
+      scenario:
+        required: true
+        type: choice
+        options: [success, failure, cancel]
+      expected_sha:
+        required: true
+        type: string
+      runner_label:
+        required: true
+        type: string
+
+permissions: {}
+
+jobs:
+  native-canary:
+    if: github.sha == inputs.expected_sha
+    runs-on: ${{ inputs.runner_label }}
+    timeout-minutes: 15
+    env:
+      CANARY_NONCE: ${{ inputs.nonce }}
+      CANARY_SCENARIO: ${{ inputs.scenario }}
+      CANARY_SHA: ${{ github.sha }}
+    steps:
+      - name: Verify BuildKit RUN and localhost service
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$CANARY_NONCE" in ''|*[!A-Za-z0-9_-]*) exit 2;; esac
+          case "$RUNNER_NAME" in ''|*[!A-Za-z0-9_.-]*) exit 2;; esac
+          case "$CANARY_SCENARIO" in success|failure|cancel) ;; *) exit 2;; esac
+          test "${#CANARY_NONCE}" -ge 16
+          test "${#CANARY_NONCE}" -le 128
+          service_id=$(docker run --detach --network host --name "ci-$CANARY_NONCE" \
+            alpine@sha256:d406446bc05b82480756ce8f1287964d28768c23955fa9480d2a74a2eae7a654 \
+            sh -c "while true; do printf 'HTTP/1.0 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nservice-ok' | nc -l -p 19080 || exit 1; done")
+          trap 'docker rm --force "$service_id" >/dev/null 2>&1 || true' EXIT
+          attempt=0
+          until response=$(curl --fail --silent --max-time 2 http://127.0.0.1:19080/); do
+            attempt=$((attempt + 1))
+            test "$attempt" -lt 30
+            sleep 1
+          done
+          test "$response" = service-ok
+          mkdir -p canary-context canary-export
+          printf '%s\n' \
+            'FROM alpine@sha256:d406446bc05b82480756ce8f1287964d28768c23955fa9480d2a74a2eae7a654' \
+            "RUN printf '%s' 'buildkit-$CANARY_NONCE' > /proof.txt" > canary-context/Dockerfile
+          /opt/buildkit/bin/buildctl --addr tcp://127.0.0.1:1234 build --no-cache \
+            --frontend dockerfile.v0 --local context=canary-context \
+            --local dockerfile=canary-context --output type=local,dest=canary-export
+          test "$(cat canary-export/proof.txt)" = "buildkit-$CANARY_NONCE"
+          printf '{"schema":1,"nonce":"%s","scenario":"%s","platform":"github","sourceSha":"%s","runId":"%s","runnerName":"%s","jobName":"native-canary","buildkitRunVerified":true,"localhostServiceVerified":true}\n' \
+            "$CANARY_NONCE" "$CANARY_SCENARIO" "$CANARY_SHA" "$GITHUB_RUN_ID" "$RUNNER_NAME" > ci-canary.json
+      - name: Publish proof before the observation hold
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ci-canary-${{ inputs.nonce }}
+          path: ci-canary.json
+          if-no-files-found: error
+          retention-days: 1
+      - name: Hold for observation, then apply the requested outcome
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$CANARY_SCENARIO" in
+            success) sleep 180;;
+            failure) sleep 45; exit 17;;
+            cancel) sleep 120; exit 19;;
+            *) exit 2;;
+          esac
